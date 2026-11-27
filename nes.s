@@ -8,7 +8,8 @@
 //   - Ricoh 2A03 APU (Pulse 1/2 w/ 1's/2's comp sweep, Triangle w/ linear ctr,
 //                     Noise 15-bit LFSR, DMC w/ DMA & IRQ, 4/5-step Frame Ctr,
 //                     exact hardware non-linear mixer + DC blocker @ 44.1kHz)
-//   - Mappers: 0 (NROM), 1 (MMC1), 2 (UxROM), 3 (CNROM), 4 (MMC3 w/ A12 IRQ)
+//   - Mappers: 0 (NROM), 1 (MMC1), 2 (UxROM), 3 (CNROM), 4 (MMC3 w/ A12 IRQ),
+//              7 (AxROM), 11 (Color Dreams), 34 (BNROM), 66 (GxROM), 71 (Camerica)
 //   - Cocoa NSWindow + CALayer nearest-neighbor + NSEvent input + AudioQueue
 // ============================================================================
 
@@ -70,10 +71,13 @@
 .equ OFF_SEC_OAM,       0x08E0      // 32 B
 .equ OFF_PAL_RAM,       0x0900      // 32 B
 
-// Joypads (0x0920..0x0927)
+// Joypads & Sync/DMA State (0x0920..0x0927)
 .equ OFF_JOY_STATE,     0x0920      // 2 B
 .equ OFF_JOY_SHIFT,     0x0922      // 2 B
 .equ OFF_JOY_STROBE,    0x0924      // u8
+.equ OFF_NMI_SAMPLE,    0x0925      // u8 sampled NMI edge
+.equ OFF_POLL_HOLD,     0x0926      // u8 !=0 freezes interrupt poll (OAM DMA / branch)
+.equ OFF_FC_DELAY,      0x0927      // u8 $4017 reset countdown (3 or 4 CPU cycles)
 
 // Mappers (0x0928..0x094F)
 .equ OFF_MMC1_SR,       0x0928      // u8
@@ -120,6 +124,8 @@
 .equ OFF_AUD_ACTIVE,    0x09D8      // u32
 .equ OFF_PC_OVR,        0x09DC      // u32 (0 = none, else PC+1)
 .equ OFF_AUD_ENERGY,    0x09E0      // u64 sum of |sample| for test verify
+.equ OFF_PPU_DECAY,     0x09E8      // 3 B open-bus capacitor decay timers (0..4, 5, 6..7)
+.equ OFF_OVF_DOT,       0x09EC      // u16 PPU dot to assert sprite overflow flag
 
 // GUI & ObjC handles (0x0A00..0x0BFF)
 .equ OFF_CLS,           0x0A00      // 3 x ptr (NSApplication, NSWindow, NSString)
@@ -348,8 +354,9 @@ L_open_rom:
 L_main_loop:
     strb    wzr, [x28, #OFF_FRAME_DONE]
 L_frame_step:
-    ldrb    w0, [x28, #OFF_NMI_PEND]
+    ldrb    w0, [x28, #OFF_NMI_SAMPLE]
     cbz     w0, 1f
+    strb    wzr, [x28, #OFF_NMI_SAMPLE]
     strb    wzr, [x28, #OFF_NMI_PEND]
     mov     w0, #0                  // vec 0 = NMI ($FFFA)
     bl      cpu_do_interrupt
@@ -629,10 +636,43 @@ L_pal_const:
 // ============================================================================
 tick_cycle:
     stp     x29, x30, [sp, #-16]!
+    // Sample IRQ before PPU/APU advances so final instruction cycle sees prev cycle state
+    ldrb    w0, [x28, #OFF_POLL_HOLD]
+    ldrb    w1, [x28, #OFF_IN_DMC_DMA]
+    orr     w0, w0, w1
+    cbnz    w0, 1f
+    ldrb    w1, [x28, #OFF_FC_IRQ]
+    ldrb    w2, [x28, #OFF_DMC + 17]
+    ldrb    w3, [x28, #OFF_MMC3_IRQPEND]
+    orr     w1, w1, w2
+    orr     w1, w1, w3
+    and     w2, w25, #4
+    cmp     w1, #0
+    ccmp    w2, #0, #0, ne
+    cset    w0, eq
+    strb    w0, [x28, #OFF_IRQ_SAMPLE]
+1:
+    // MMC3 M2 filter: count CPU cycles while A12==0 (clamped)
+    ldrb    w0, [x28, #OFF_MMC3_A12PREV]
+    cbnz    w0, 2f
+    ldrh    w1, [x28, #OFF_MMC3_A12LOW]
+    cmp     w1, #8
+    b.ge    2f
+    add     w1, w1, #1
+    strh    w1, [x28, #OFF_MMC3_A12LOW]
+2:
     ldr     x0, [x28, #OFF_CYCLES]
     add     x0, x0, #1
     str     x0, [x28, #OFF_CYCLES]
     bl      ppu_dot_step
+    // Sample NMI edge after PPU dot #1 of the cycle
+    ldrb    w0, [x28, #OFF_POLL_HOLD]
+    ldrb    w1, [x28, #OFF_IN_DMC_DMA]
+    orr     w0, w0, w1
+    cbnz    w0, 3f
+    ldrb    w0, [x28, #OFF_NMI_PEND]
+    strb    w0, [x28, #OFF_NMI_SAMPLE]
+3:
     bl      ppu_dot_step
     bl      ppu_dot_step
     bl      apu_step
@@ -731,6 +771,15 @@ cpu_do_interrupt:
     csel    w1, w1, w2, eq
     orr     w0, w25, w1
     bl      cpu_push
+    cbz     w19, 2f
+    ldrb    w0, [x28, #OFF_NMI_SAMPLE]
+    cbz     w0, 2f
+    strb    wzr, [x28, #OFF_NMI_PEND]
+    mov     w19, #0                 // NMI hijacks IRQ/BRK vector
+2:
+    strb    wzr, [x28, #OFF_NMI_SAMPLE]
+    mov     w0, #1
+    strb    w0, [x28, #OFF_POLL_HOLD] // vector fetch does not pre-arm next instruction NMI
     orr     w25, w25, #0x04           // I = 1
     strb    wzr, [x28, #OFF_IRQ_SAMPLE]
     // Vector: NMI=$FFFA, IRQ/BRK=$FFFE
@@ -744,6 +793,7 @@ cpu_do_interrupt:
     str     w0, [sp]
     add     w0, w19, #1
     bl      cpu_read
+    strb    wzr, [x28, #OFF_POLL_HOLD]
     ldr     w1, [sp], #16
     orr     w20, w1, w0, lsl #8
     ldp     x19, x30, [sp], #16
@@ -787,6 +837,7 @@ L_am_idx_common:
     ldr     w5, [sp, #16]           // force_extra
     cmp     w3, w4
     cset    w6, ne
+    str     w6, [sp, #16]           // save crossed flag for SHX/SHY/AHX/TAS
     orr     w5, w5, w6
     cbz     w5, 1f
     and     w0, w2, #0xFF
@@ -795,7 +846,9 @@ L_am_idx_common:
     ldp     w0, w1, [sp, #24]
     add     w2, w0, w1
 1:
+    ldr     w6, [sp, #16]
     and     w0, w2, #0xFFFF
+    orr     w0, w0, w6, lsl #16
     b       L_am_done
 L_am_indx: // (zp, X)
     bl      fetch_pc_byte
@@ -960,8 +1013,6 @@ cpu_step:
     bl      tick_cycle
     b       L_cpu_exit
 1:
-    and     w0, w25, #4             // save old_I at [sp, #16]
-    str     w0, [sp, #16]
     bl      fetch_pc_byte
     mov     w19, w0                 // w19 = opcode
 
@@ -1071,15 +1122,26 @@ L_cc0_branch:
     ubfx    w4, w19, #5, #1
     cmp     w3, w4
     b.ne    L_cpu_done
-    mov     w0, w20
-    bl      cpu_read
     sxtb    w1, w26
     add     w2, w20, w1
     and     w2, w2, #0xFFFF
     eor     w3, w2, w20
     tst     w3, #0xFF00
-    b.eq    1f
+    b.ne    2f
+    // Taken branch without page cross skips interrupt poll on cycle 3
     str     w2, [sp, #20]
+    mov     w1, #1
+    strb    w1, [x28, #OFF_POLL_HOLD]
+    mov     w0, w20
+    bl      cpu_read
+    strb    wzr, [x28, #OFF_POLL_HOLD]
+    ldr     w2, [sp, #20]
+    b       1f
+2:
+    str     w2, [sp, #20]
+    mov     w0, w20
+    bl      cpu_read
+    ldr     w2, [sp, #20]
     and     w0, w20, #0xFF00
     and     w1, w2, #0xFF
     orr     w0, w0, w1
@@ -1414,34 +1476,19 @@ L_a_nz:
     mov     w21, w0
     b       L_cpu_done
 L_st_glitch_wr:
-    lsr     w2, w26, #8
-    add     w2, w2, #1
+    ubfx    w2, w26, #8, #8         // eff_hi
+    tst     w26, #(1 << 16)         // crossed page?
+    add     w4, w2, #1
+    csel    w2, w2, w4, ne          // base_hi+1 (if crossed, eff_hi is already base_hi+1)
     and     w3, w3, w2
+    b.eq    L_st_wr
+    bfi     w26, w3, #8, #8         // on page cross, corrupted addr_hi = stored val
 L_st_wr:
     mov     w0, w26
     mov     w1, w3
     bl      cpu_write
 
 L_cpu_done:
-    and     w0, w25, #4
-    ldr     w1, [sp, #16]
-    cmp     w19, #0x58
-    b.eq    1f
-    cmp     w19, #0x78
-    b.eq    1f
-    cmp     w19, #0x28
-    b.ne    2f
-1:  mov     w0, w1
-2:  ldrb    w1, [x28, #OFF_FC_IRQ]
-    ldrb    w2, [x28, #OFF_DMC + 17]
-    ldrb    w3, [x28, #OFF_MMC3_IRQPEND]
-    orr     w1, w1, w2
-    orr     w1, w1, w3
-    cmp     w1, #0
-    ccmp    w0, #0, #0, ne
-    cset    w0, eq
-    strb    w0, [x28, #OFF_IRQ_SAMPLE]
-
 L_cpu_exit:
     ldp     x29, x30, [sp], #32
     ret
@@ -1605,6 +1652,8 @@ L_wr_joy:
     b       L_wr_ret
 L_wr_oamdma:
     lsl     w9, w1, #8
+    mov     w10, #1
+    strb    w10, [x28, #OFF_POLL_HOLD]
     sub     sp, sp, #16
     str     w9, [sp]
     bl      tick_cycle
@@ -1627,6 +1676,7 @@ L_wr_oamdma:
     cmp     w10, #256
     b.lt    2b
     add     sp, sp, #16
+    strb    wzr, [x28, #OFF_POLL_HOLD]
     b       L_wr_ret
 L_wr_prgram:
     ldrb    w2, [x28, #OFF_MAPPER]
@@ -1726,9 +1776,19 @@ mapper_init:
     mov     w1, #0
     bl      set_prg_16k
     ldrb    w0, [x28, #OFF_MAPPER]
+    cmp     w0, #7
+    b.ne    4f
+    str     wzr, [x28, #OFF_NT_MAP]  // AxROM powers on 1-screen A
+4:
     cmp     w0, #66
-    mov     w1, #1
-    b.eq    0f
+    b.eq    5f
+    cmp     w0, #34
+    ccmp    w0, #7, #4, ne
+    ccmp    w0, #11, #4, ne
+    b.ne    6f
+5:  mov     w1, #1
+    b       0f
+6:
     ldr     x1, [x28, #OFF_PRG_SIZE]
     lsr     x1, x1, #14
     sub     w1, w1, #1              // last 16K bank
@@ -1770,11 +1830,51 @@ mapper_write: // (w0=addr16, w1=val8)
     b.eq    L_mw_cnrom
     cmp     w2, #4
     b.eq    L_mw_mmc3
+    cmp     w2, #7
+    b.eq    L_mw_axrom
+    cmp     w2, #11
+    b.eq    L_mw_colordreams
+    cmp     w2, #34
+    b.eq    L_mw_bnrom
     cmp     w2, #66
     b.eq    L_mw_gxrom
+    cmp     w2, #71
+    b.eq    L_mw_camerica
 L_mw_ret:
     ldr     x30, [sp], #16
     ret
+
+L_mw_axrom: // Mapper 7 (AxROM): bits 0..2=32K PRG, bit 4=1-screen NT
+    ubfx    w0, w1, #4, #1
+    adr     x9, L_mmc1_mir
+    ldr     w2, [x9, w0, uxtw #2]
+    str     w2, [x28, #OFF_NT_MAP]
+    and     w1, w1, #7
+    b       L_set_prg_32k
+
+L_mw_colordreams: // Mapper 11: bits 0..1=32K PRG, bits 4..7=8K CHR
+    str     w1, [sp, #-16]!
+    ubfx    w0, w1, #4, #4
+    bl      set_chr_8k
+    ldr     w1, [sp], #16
+    and     w1, w1, #3
+    b       L_set_prg_32k
+
+L_mw_camerica: // Mapper 71: $9xxx bit4=1scr mir, $C000-$FFFF=16K PRG
+    lsr     w2, w0, #12
+    cmp     w2, #0xC
+    b.ge    L_mw_uxrom
+    cmp     w2, #9
+    b.ne    L_mw_ret
+    ubfx    w0, w1, #4, #1
+    adr     x9, L_mmc1_mir
+    ldr     w2, [x9, w0, uxtw #2]
+    str     w2, [x28, #OFF_NT_MAP]
+    b       L_mw_ret
+
+L_mw_bnrom: // Mapper 34 (BNROM): bits 0..3=32K PRG
+    and     w1, w1, #15
+    b       L_set_prg_32k
 
 L_mw_gxrom: // Mapper 66 (GxROM/MHROM): bits 4..5=32K PRG, bits 0..1=8K CHR, w/ bus conflict
     str     w1, [sp, #-16]!
@@ -1782,11 +1882,11 @@ L_mw_gxrom: // Mapper 66 (GxROM/MHROM): bits 4..5=32K PRG, bits 0..1=8K CHR, w/ 
     ldr     w1, [sp], #16
     and     w1, w1, w0
     str     w1, [sp, #-16]!
-    mov     w0, w1
-    and     w0, w0, #3
+    and     w0, w1, #3
     bl      set_chr_8k
     ldr     w1, [sp], #16
     ubfx    w1, w1, #4, #2
+L_set_prg_32k:
     lsl     w1, w1, #1
     str     w1, [sp, #-16]!
     mov     w0, #0
@@ -2040,16 +2140,11 @@ mmc3_a12_check: // (w0 = ppu_addr14)
     ubfx    w0, w0, #12, #1         // current A12
     ldrb    w1, [x28, #OFF_MMC3_A12PREV]
     strb    w0, [x28, #OFF_MMC3_A12PREV]
-    cbnz    w0, 1f
-    ldrh    w2, [x28, #OFF_MMC3_A12LOW]
-    add     w2, w2, #1
-    strh    w2, [x28, #OFF_MMC3_A12LOW]
-    ret
-1:
-    cbnz    w1, 4f
+    cbz     w0, 4f                  // A12==0: tick_cycle counts M2 low cycles
     ldrh    w2, [x28, #OFF_MMC3_A12LOW]
     strh    wzr, [x28, #OFF_MMC3_A12LOW]
-    cmp     w2, #8
+    cbnz    w1, 4f
+    cmp     w2, #3                  // rising edge requires >= 3 CPU cycles low
     b.lt    4f
     // Clock scanline counter
     ldrb    w3, [x28, #OFF_MMC3_CNT]
@@ -2090,11 +2185,14 @@ ppu_update_nmi:
     ubfx    w0, w0, #7, #1          // nmi_now = ctrl.7 && status.7
     ldrb    w2, [x28, #OFF_NMI_PREV]
     strb    w0, [x28, #OFF_NMI_PREV]
-    cbnz    w2, 1f
     cbz     w0, 1f
+    cbnz    w2, 2f
     mov     w3, #1
     strb    w3, [x28, #OFF_NMI_PEND]
+    ret
 1:
+    strb    wzr, [x28, #OFF_NMI_PEND]
+2:
     ret
 
 ppu_chr_read: // (w0=addr14) -> w0=byte
@@ -2119,6 +2217,11 @@ ppu_vram_read: // (w0=addr14) -> w0=byte
     mov     w1, #0x3F00
     cmp     w0, w1
     b.ge    1f
+    stp     x0, x30, [sp, #-16]!
+    bl      mmc3_a12_check
+    ldr     w0, [sp]
+    ldr     x30, [sp, #8]
+    add     sp, sp, #16
     ubfx    w1, w0, #10, #2
     add     x9, x28, #OFF_NT_MAP
     ldrb    w1, [x9, w1, uxtw]
@@ -2137,11 +2240,16 @@ ppu_vram_read: // (w0=addr14) -> w0=byte
 
 ppu_vram_write: // (w0=addr14, w1=val8)
     and     w0, w0, #0x3FFF
-    cmp     w0, #0x2000
-    b.lt    L_pvw_chr
     mov     w2, #0x3F00
     cmp     w0, w2
     b.ge    L_pvw_pal
+    stp     x0, x1, [sp, #-16]!
+    str     x30, [sp, #-16]!
+    bl      mmc3_a12_check
+    ldr     x30, [sp], #16
+    ldp     x0, x1, [sp], #16
+    cmp     w0, #0x2000
+    b.lt    L_pvw_chr
     ubfx    w2, w0, #10, #2
     add     x9, x28, #OFF_NT_MAP
     ldrb    w2, [x9, w2, uxtw]
@@ -2193,22 +2301,27 @@ L_pr_status:
     strb    wzr, [x28, #OFF_PPU_W]
     str     w0, [sp, #-16]!
     bl      ppu_update_nmi
-    // Race condition check at scanline 241 dots 0, 1, 2
+    // Race condition check at scanline 241 (OFF_DOT==1 -> before dot 1; 2..3 -> just after dot 1..2)
     ldrh    w1, [x28, #OFF_SCANLINE]
     cmp     w1, #241
     b.ne    2f
     ldrh    w2, [x28, #OFF_DOT]
-    cbnz    w2, 1f
+    cmp     w2, #1
+    b.ne    1f
     mov     w3, #1
     strb    w3, [x28, #OFF_NMI_SUPPRESS]
     b       2f
 1:
     cmp     w2, #2
+    b.lt    2f
+    cmp     w2, #3
     b.gt    2f
     strb    wzr, [x28, #OFF_NMI_PEND]
 2:
     ldr     w0, [sp], #16
     strb    w0, [x28, #OFF_PPU_OPENBUS]
+    mov     w8, #0xE0
+    bl      ppu_ob_refresh
     b       L_pr_ret
 L_pr_oamdata:
     ldrb    w1, [x28, #OFF_OAM_ADDR]
@@ -2220,6 +2333,8 @@ L_pr_oamdata:
     bic     w0, w0, #0x1C
 1:
     strb    w0, [x28, #OFF_PPU_OPENBUS]
+    mov     w8, #0xFF
+    bl      ppu_ob_refresh
     b       L_pr_ret
 L_pr_ppudata:
     ldrh    w0, [x28, #OFF_PPU_V]
@@ -2244,6 +2359,7 @@ L_pr_ppudata:
     bl      ppu_vram_read
     strb    w0, [x28, #OFF_PPU_BUF]
     ldr     w0, [sp, #4]
+    mov     w8, #0x3F
     b       2f
 1:
     ldrb    w2, [x28, #OFF_PPU_BUF]
@@ -2252,14 +2368,32 @@ L_pr_ppudata:
     bl      ppu_vram_read
     strb    w0, [x28, #OFF_PPU_BUF]
     ldr     w0, [sp, #4]
+    mov     w8, #0xFF
 2:
     add     sp, sp, #16
     strb    w0, [x28, #OFF_PPU_OPENBUS]
+    bl      ppu_ob_refresh
     str     w0, [sp, #-16]!
     bl      ppu_inc_v_2007
     ldr     w0, [sp], #16
 L_pr_ret:
     ldp     x29, x30, [sp], #16
+    ret
+
+ppu_ob_refresh: // w8 = mask (0xE0/0x3F/0xFF); preserves w0..w7
+    mov     w9, #45
+    tst     w8, #0x80
+    b.eq    1f
+    strb    w9, [x28, #(OFF_PPU_DECAY + 0)]
+1:
+    tst     w8, #0x20
+    b.eq    2f
+    strb    w9, [x28, #(OFF_PPU_DECAY + 1)]
+2:
+    tst     w8, #0x01
+    b.eq    3f
+    strb    w9, [x28, #(OFF_PPU_DECAY + 2)]
+3:
     ret
 
 ppu_inc_v_2007:
@@ -2278,6 +2412,8 @@ ppu_inc_v_2007:
 ppu_reg_write: // (w0=reg0..7, w1=val8)
     stp     x29, x30, [sp, #-16]!
     strb    w1, [x28, #OFF_PPU_OPENBUS]
+    mov     w8, #0xFF
+    bl      ppu_ob_refresh
     cbz     w0, L_pw_ctrl
     cmp     w0, #1
     b.eq    L_pw_mask
@@ -2299,6 +2435,13 @@ L_pw_ctrl:
     and     w3, w1, #3
     orr     w2, w2, w3, lsl #10
     strh    w2, [x28, #OFF_PPU_T]
+    ldrh    w2, [x28, #OFF_SCANLINE]
+    cmp     w2, #261
+    b.ne    1f
+    ldrh    w2, [x28, #OFF_DOT]
+    cmp     w2, #1
+    b.eq    L_pw_ret
+1:
     bl      ppu_update_nmi
     b       L_pw_ret
 L_pw_mask:
@@ -2418,8 +2561,12 @@ ppu_eval_sprites:
     csel    w2, w2, w3, ne          // height = 8 or 16
     mov     w3, #0                  // n = 0..63
     mov     w4, #0                  // count = 0..8
+    mov     w14, #65                // current dot in sprite eval (65..256)
     strb    wzr, [x28, #OFF_SPR0_NPRES]
+    strh    wzr, [x28, #OFF_OVF_DOT]
 L_eval_loop:
+    cmp     w4, #8
+    b.ge    L_eval_overflow
     lsl     w5, w3, #2              // n*4
     ldrb    w6, [x9, w5, uxtw]      // oam_y
     sub     w7, w0, w6              // diff = scanline - oam_y
@@ -2427,9 +2574,7 @@ L_eval_loop:
     b.lt    1f
     cmp     w7, w2
     b.ge    1f
-    // In range!
-    cmp     w4, #8
-    b.ge    L_eval_overflow
+    // In range! (+8 dots total incl. +2 at 1:)
     cbnz    w3, 2f
     mov     w11, #1
     strb    w11, [x28, #OFF_SPR0_NPRES]
@@ -2438,7 +2583,9 @@ L_eval_loop:
     ldr     w12, [x9, w5, uxtw]     // copy 4 bytes (Y, tile, attr, X)
     str     w12, [x10, w11, uxtw]
     add     w4, w4, #1
+    add     w14, w14, #6
 1:
+    add     w14, w14, #2
     add     w3, w3, #1
     cmp     w3, #64
     b.lt    L_eval_loop
@@ -2456,11 +2603,11 @@ L_eval_overflow:
     b.lt    4f
     cmp     w7, w2
     b.ge    4f
-    ldrb    w11, [x28, #OFF_PPU_STATUS]
-    orr     w11, w11, #0x20         // set overflow flag
-    strb    w11, [x28, #OFF_PPU_STATUS]
+    add     w14, w14, #1            // dot on which $2002.5 asserts
+    strh    w14, [x28, #OFF_OVF_DOT]
     b       L_eval_done
 4:
+    add     w14, w14, #2
     add     w3, w3, #1
     add     w5, w5, #1
     and     w5, w5, #3
@@ -2570,12 +2717,10 @@ ppu_dot_step:
     strb    w0, [x28, #OFF_PPU_STATUS]
     strb    wzr, [x28, #OFF_NMI_SUPPRESS]
     strb    wzr, [x28, #OFF_SPR_CNT]
-    bl      ppu_update_nmi
-    lsr     w10, w19, #16
-    and     w11, w19, #0xFFFF
-    ldrb    w12, [x28, #OFF_PPU_MASK]
-    tst     w12, #0x18
-    cset    w13, ne
+    strb    wzr, [x28, #OFF_SPR_NCNT]
+    strb    wzr, [x28, #OFF_SPR0_NPRES]
+    strb    wzr, [x28, #OFF_NMI_PREV]
+    strh    wzr, [x28, #OFF_OVF_DOT]
     b       L_ppu_active
 1:
     // Scanline 241 dot 1: set VBL and frame_done
@@ -2589,6 +2734,26 @@ ppu_dot_step:
     strb    w0, [x28, #OFF_PPU_STATUS]
     bl      ppu_update_nmi
 2:
+    // Decay PPU open-bus bit groups {0xC0, 0x20, 0x1F} after 45 frames (~750ms)
+    ldrb    w0, [x28, #OFF_PPU_OPENBUS]
+    mov     w1, #0
+    movz    w2, #0x20C0
+    movk    w2, #0x001F, lsl #16
+    add     x9, x28, #OFF_PPU_DECAY
+3:
+    ldrb    w3, [x9, x1]
+    cbz     w3, 4f
+    sub     w3, w3, #1
+    strb    w3, [x9, x1]
+    cbnz    w3, 4f
+    and     w4, w2, #0xFF
+    bic     w0, w0, w4
+4:
+    lsr     w2, w2, #8
+    add     w1, w1, #1
+    cmp     w1, #3
+    b.lt    3b
+    strb    w0, [x28, #OFF_PPU_OPENBUS]
     mov     w0, #1
     strb    w0, [x28, #OFF_FRAME_DONE]
     b       L_ppu_advance
@@ -2741,24 +2906,33 @@ L_px_color:
 L_ppu_fetch:
     cbz     w13, L_ppu_advance          // rendering disabled -> skip Loopy/fetches
 
-    // Sprite evaluation at dot 257 on visible scanlines (0..239)
+    // Sprite evaluation starts at dot 65 on visible scanlines (0..239)
     cmp     w10, #240
     b.ge    1f
-    cmp     w11, #257
-    b.ne    1f
+    cmp     w11, #65
+    b.ne    5f
     bl      ppu_eval_sprites
     lsr     w10, w19, #16
     and     w11, w19, #0xFFFF
+5:
+    ldrh    w0, [x28, #OFF_OVF_DOT]
+    cbz     w0, 1f
+    cmp     w11, w0
+    b.ne    1f
+    ldrb    w1, [x28, #OFF_PPU_STATUS]
+    orr     w1, w1, #0x20
+    strb    w1, [x28, #OFF_PPU_STATUS]
+    strh    wzr, [x28, #OFF_OVF_DOT]
 1:
-    // Sprite pattern fetches during dots 261, 269, ..., 317 (dot >= 257 && dot <= 320 && (dot & 7) == 5)
+    // Sprite pattern fetches during dots 260, 268, ..., 316 (dot >= 257 && dot <= 320 && (dot & 7) == 4)
     cmp     w11, #257
     b.lt    2f
     cmp     w11, #320
     b.gt    2f
     and     w0, w11, #7
-    cmp     w0, #5
+    cmp     w0, #4
     b.ne    2f
-    sub     w0, w11, #261
+    sub     w0, w11, #260
     lsr     w0, w0, #3                  // slot 0..7
     bl      ppu_fetch_sprite
     lsr     w10, w19, #16
@@ -2793,9 +2967,9 @@ L_bg_step:
     b.eq    L_bg_nt
     cmp     w0, #3
     b.eq    L_bg_at
-    cmp     w0, #5
+    cmp     w0, #4
     b.eq    L_bg_plane
-    cmp     w0, #7
+    cmp     w0, #6
     b.eq    L_bg_plane
     cbnz    w0, L_loopy_hv
 
@@ -2886,19 +3060,26 @@ L_loopy_hv:
 L_ppu_advance:
     lsr     w10, w19, #16
     and     w11, w19, #0xFFFF
-    ldrb    w12, [x28, #OFF_PPU_MASK]
-    tst     w12, #0x18
-    b.eq    1f
     ldrb    w0, [x28, #OFF_ODD_FRAME]
-    cbz     w0, 1f
     cmp     w10, #261
     b.ne    1f
+    cmp     w11, #338
+    b.ne    0f
+    ldrb    w12, [x28, #OFF_PPU_MASK]
+    tst     w12, #0x18              // latch skip decision at dot 338
+    bic     w0, w0, #2
+    orr     w1, w0, #2
+    csel    w0, w1, w0, ne
+    strb    w0, [x28, #OFF_ODD_FRAME]
+    b       1f
+0:
     cmp     w11, #339
+    b.ne    1f
+    cmp     w0, #3                  // odd_frame(1) & skip_latched(2)
     b.ne    1f
     strh    wzr, [x28, #OFF_DOT]
     strh    wzr, [x28, #OFF_SCANLINE]
-    eor     w0, w0, #1
-    strb    w0, [x28, #OFF_ODD_FRAME]
+    strb    wzr, [x28, #OFF_ODD_FRAME]
     b       L_ppu_ret
 1:
     add     w11, w11, #1
@@ -2910,6 +3091,7 @@ L_ppu_advance:
     b.lt    2f
     mov     w10, #0
     ldrb    w0, [x28, #OFF_ODD_FRAME]
+    and     w0, w0, #1
     eor     w0, w0, #1
     strb    w0, [x28, #OFF_ODD_FRAME]
 2:
@@ -3116,10 +3298,10 @@ L_aw_4017:
     cbz     w3, 1f
     strb    wzr, [x28, #OFF_FC_IRQ]
 1:
-    str     wzr, [x28, #OFF_FC_CYC]
-    cbz     w2, L_aw_ret
-    bl      apu_clock_quarter
-    bl      apu_clock_half
+    ldr     x0, [x28, #OFF_CYCLES]
+    and     w0, w0, #1
+    add     w0, w0, #3              // even cycle -> 3 cycles, odd -> 4 cycles
+    strb    w0, [x28, #OFF_FC_DELAY]
 L_aw_ret:
     ldp     x29, x30, [sp], #16
     ret
@@ -3297,7 +3479,7 @@ apu_clock_half:
     mov     w4, #0x20
     csel    w3, w3, w4, eq
     tst     w0, w3
-    ccmp    w1, #0, #0, eq
+    ccmp    w1, #0, #4, eq          // if halt != 0, force Z=1 to skip length dec
     b.eq    2f
     sub     w1, w1, #1
     strb    w1, [x9, #6]
@@ -3388,7 +3570,8 @@ apu_step:
 
 L_apu_noise:
     ldrh    w0, [x28, #OFF_NOISE + 4]
-    cbnz    w0, 1f
+    subs    w0, w0, #1
+    b.gt    1f
     ldrh    w0, [x28, #OFF_NOISE + 2]
     strh    w0, [x28, #OFF_NOISE + 4]
     ldrh    w1, [x28, #OFF_NOISE + 12]
@@ -3405,13 +3588,13 @@ L_apu_noise:
     strh    w1, [x28, #OFF_NOISE + 12]
     b       L_apu_dmc
 1:
-    sub     w0, w0, #1
     strh    w0, [x28, #OFF_NOISE + 4]
 
 L_apu_dmc:
     bl      dmc_fill_buf
     ldrh    w0, [x28, #OFF_DMC + 6]
-    cbnz    w0, 1f
+    subs    w0, w0, #1
+    b.gt    1f
     ldrh    w0, [x28, #OFF_DMC + 4]
     strh    w0, [x28, #OFF_DMC + 6]
     ldrb    w1, [x28, #OFF_DMC + 16] // silence
@@ -3447,22 +3630,40 @@ L_apu_dmc:
     strb    w3, [x28, #OFF_DMC + 15]
     b       L_apu_fc
 1:
-    sub     w0, w0, #1
     strh    w0, [x28, #OFF_DMC + 6]
 
 L_apu_fc:
     ldr     w0, [x28, #OFF_FC_CYC]
     add     w0, w0, #1
     str     w0, [x28, #OFF_FC_CYC]
+    ldrb    w5, [x28, #OFF_FC_DELAY]
+    cbz     w5, 10f
+    sub     w5, w5, #1
+    strb    w5, [x28, #OFF_FC_DELAY]
+    cbnz    w5, 10f
+    str     wzr, [x28, #OFF_FC_CYC]
+    ldrb    w2, [x28, #OFF_FC_MODE]
+    cbnz    w2, L_fc_qh
+    b       L_apu_sample
+10:
     ldrb    w2, [x28, #OFF_FC_MODE]
     adr     x10, L_fc_steps
     cmp     w2, #0
     cset    w3, ne
     add     w3, w3, #3              // last_idx: 3 (4-step) or 4 (5-step)
     ldrh    w4, [x10, w3, uxtw #1]
-    add     w4, w4, #1
+    add     w4, w4, #1              // 29830 (mode 0) or 37282 (mode 1)
     cmp     w0, w4
-    b.eq    2f
+    b.lt    11f
+    str     wzr, [x28, #OFF_FC_CYC]
+    cbnz    w2, L_apu_sample
+    b       L_fc_set_irq            // mode 0 asserts IRQ on 29830 too
+11:
+    cbnz    w2, 12f
+    sub     w5, w4, #2              // 29828
+    cmp     w0, w5
+    b.eq    L_fc_set_irq
+12:
     mov     w1, #0
 1:
     ldrh    w4, [x10, w1, uxtw #1]
@@ -3472,18 +3673,22 @@ L_apu_fc:
     cmp     w1, w3
     b.le    1b
     b       L_apu_sample
-2:
-    str     wzr, [x28, #OFF_FC_CYC]
-    b       L_apu_sample
 3:
     cmp     w1, #3
     b.ne    4f
     cbnz    w2, L_apu_sample        // mode 1 ignores step 3 (29829)
+L_fc_set_irq_qh:
     ldrb    w4, [x28, #OFF_FC_INHIB]
     cbnz    w4, L_fc_qh
     mov     w4, #1
     strb    w4, [x28, #OFF_FC_IRQ]
     b       L_fc_qh
+L_fc_set_irq:
+    ldrb    w4, [x28, #OFF_FC_INHIB]
+    cbnz    w4, L_apu_sample
+    mov     w4, #1
+    strb    w4, [x28, #OFF_FC_IRQ]
+    b       L_apu_sample
 4:
     tbnz    w1, #2, L_fc_qh         // step 4 -> quarter + half
     tbnz    w1, #0, L_fc_qh         // step 1 -> quarter + half
@@ -3954,8 +4159,10 @@ dump_state:
     ldr     x4, [x28, #OFF_AUD_ENERGY]
     add     x9, x28, #PAGE_PRGRAM, lsl #12
     ldrb    w5, [x9, #0]            // $6000 (blargg status)
+    ldrb    w6, [x28, #0xF0]        // $F0 (2005 blargg status)
+    ldrb    w7, [x28, #0xF8]        // $F8 (2005 blargg status)
     // Print via printf(fmt, ...) — on Darwin ARM64 varargs go on stack!
-    sub     sp, sp, #96
+    sub     sp, sp, #112
     str     x20, [sp, #0]           // PC
     str     x21, [sp, #8]           // A
     str     x22, [sp, #16]          // X
@@ -3968,9 +4175,64 @@ dump_state:
     str     x11, [sp, #72]          // fb_hash
     str     x4,  [sp, #80]          // aud_energy
     str     x5,  [sp, #88]          // $6000
+    str     x6,  [sp, #96]          // $F0
+    str     x7,  [sp, #104]         // $F8
     adr     x0, str_dump
     bl      _printf
-    add     sp, sp, #96
+    add     sp, sp, #112
+    add     x9, x28, #PAGE_PRGRAM, lsl #12
+    ldr     w6, [x9]
+    lsr     w6, w6, #8
+    movz    w7, #0xB0DE
+    movk    w7, #0x0061, lsl #16
+    cmp     w6, w7
+    b.ne    1f
+    add     x0, x9, #4
+    bl      _puts
+    b       6f
+1:
+    // Print ASCII text rows from CIRAM nametables (rows 0..29, 32..61)
+    sub     sp, sp, #48
+    add     x20, x28, #PAGE_CIRAM, lsl #12
+    mov     w21, #0                 // row 0..63
+2:
+    and     w0, w21, #31
+    cmp     w0, #30
+    b.ge    5f                      // skip attribute table rows 30,31,62,63
+    mov     w1, #0                  // col 0..31
+    mov     w2, #0                  // trimmed len
+    mov     w3, #0                  // ASCII letter count
+3:
+    add     w4, w1, w21, lsl #5
+    ldrb    w5, [x20, w4, uxtw]
+    sub     w7, w5, #0x20
+    cmp     w7, #94
+    mov     w6, #' '
+    csel    w5, w5, w6, ls
+    strb    w5, [sp, w1, uxtw]
+    cmp     w5, #0x20
+    b.eq    4f
+    add     w2, w1, #1
+    orr     w7, w5, #0x20
+    sub     w7, w7, #'a'
+    cmp     w7, #25
+    b.hi    4f
+    add     w3, w3, #1
+4:
+    add     w1, w1, #1
+    cmp     w1, #32
+    b.lt    3b
+    cmp     w3, #3
+    b.lt    5f
+    strb    wzr, [sp, w2, uxtw]
+    mov     x0, sp
+    bl      _puts
+5:
+    add     w21, w21, #1
+    cmp     w21, #64
+    b.lt    2b
+    add     sp, sp, #48
+6:
     ldr     x30, [sp], #16
     ret
 
@@ -4022,7 +4284,7 @@ str_usage:      .asciz "usage: nes [-h frames] [-p hex_pc] [-d] <rom.nes>\n"
 str_title:      .asciz "NES"
 str_nearest:    .asciz "nearest"
 str_runloop:    .asciz "kCFRunLoopDefaultMode"
-str_dump:       .asciz "PC=%04X A=%02X X=%02X Y=%02X S=%02X P=%02X $02=%02X $03=%02X cyc=%llu fb=%08X aud=%llu $6000=%02X\n"
+str_dump:       .asciz "PC=%04X A=%02X X=%02X Y=%02X S=%02X P=%02X $02=%02X $03=%02X cyc=%llu fb=%08X aud=%llu $6000=%02X $F0=%02X $F8=%02X\n"
 
 L_objc_classes:
     .asciz "NSApplication"

@@ -14,4 +14,14 @@ nes: nes.s
 clean:
 	rm -f nes *.o
 
-.PHONY: all clean
+size: nes
+	@ls -lh nes
+	@size -m nes
+
+bench: nes
+	@bash scripts/compare_smolnes.sh
+
+test: nes
+	python3 tests/run_tests.py
+
+.PHONY: all clean size bench test
