@@ -1,4 +1,8 @@
-nes
+/nes
+/nes-x86_64
+/nes_x86_64.s
+/nes_x86_64.s.tmp
 *.o
 *.nes
+__pycache__/
 .DS_Store

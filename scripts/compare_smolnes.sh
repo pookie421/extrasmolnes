@@ -3,11 +3,13 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SMOLNES_DIR="${SMOLNES_DIR:-/tmp/smolnes}"
+SMOLNES_BASELINE=007eb038f9bcddcbc400b4fd3878927f2016e545
 TMP_OUT="$(mktemp -d)"
 trap 'rm -rf "$TMP_OUT"' EXIT
 
 if [ ! -f "$SMOLNES_DIR/smolnes.c" ]; then
-    git clone --depth 1 https://github.com/binji/smolnes.git "$SMOLNES_DIR"
+    git clone --no-checkout https://github.com/binji/smolnes.git "$SMOLNES_DIR"
+    git -C "$SMOLNES_DIR" checkout --detach "$SMOLNES_BASELINE"
 fi
 
 if ! command -v pkg-config >/dev/null 2>&1 || ! pkg-config --exists sdl2; then

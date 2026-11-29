@@ -1,83 +1,125 @@
-# extrasmolnes
+# ExtraSmolNES
 
-Ultra-small, complete Nintendo Entertainment System (NES) emulator written in pure ARM64 assembly (`nes.s`) for Apple Silicon macOS.
+ExtraSmolNES is a compact NTSC NES emulator for macOS. It emulates the 2A03 CPU and APU, 2C02 PPU, two controller ports, and ten cartridge mapper numbers. AppKit and CoreGraphics display the 256×240 framebuffer with nearest-neighbor scaling, and AudioQueue plays 44.1 kHz mono audio.
 
-Emulates the Ricoh 2A03 CPU, 2C02 PPU, 2A03 APU, controllers, and core commercial mappers with native macOS `Cocoa` / `CoreGraphics` / `QuartzCore` video and real-time 44.1 kHz `AudioQueue` sound — with **zero external libraries**, **`14,328` bytes** of `__TEXT,__text` (`14,580` B total `__TEXT` sections, strictly `< 16 KiB`), and a **`34,736`-byte** signed Mach-O binary on disk.
+The emulator is written in ARM64 assembly. The Intel build generates native x86-64 assembly from the same source. Both builds use macOS system libraries and frameworks at runtime. See [architecture and debugging](docs/architecture.md) for the shared core, translation, and test layout.
 
-## Features
+## Screenshots
 
-- **2A03 CPU**: Complete official + unofficial opcodes (`LAX`, `SAX`, `ANC`, `ALR`, `ARR`, `XAA`, `AXS`, `SLO`–`ISC`, `SHX`/`SHY`/`AHX`/`TAS` w/ page-cross glitch), BCD disabled, `JMP ($xxFF)` page wrap, 1-instruction `CLI`/`SEI`/`PLP` IRQ delay, RMW dummy writes, penultimate-cycle NMI/IRQ sampling, interrupt hijacking, OAM DMA (`513`/`514` cycles), and DMC DMA cycle stealing.
-- **2C02 PPU**: Dot-exact Loopy `v`/`t`/`x`/`w` scroll & fetch pipeline, `8×8` and `8×16` sprites, Sprite 0 hit (`0..254`), cycle-accurate sprite overflow (`dot = 65 + ...`) with hardware diagonal OAM overflow bug, PPU open-bus 3-group capacitor decay, VBL/NMI suppression race dots (`(241, 1..3)`), odd-frame dot skip, palette mirroring, and dynamically generated 512-color Bisqwit NTSC palette with grayscale & RGB emphasis.
-- **2A03 APU**: Pulse 1 & 2 (1's/2's-complement sweeps + envelopes), Triangle (linear + length counters), Noise (15-bit LFSR short/long modes), DMC (cycle-accurate period table, sample DMA & IRQ), `$4017` `3`/`4`-cycle write jitter (`4`/`5`-step frame counter), non-linear hardware mixer, and DC-blocking high-pass filter @ 44.1 kHz via Apple `AudioQueue`.
-- **Mappers**: `0` (NROM), `1` (MMC1 w/ SUROM 512K & consecutive-write filter), `2` (UxROM), `3` (CNROM), `4` (MMC3 Rev B w/ M2-filtered PPU `A12` rising-edge scanline IRQ), `7` (AxROM w/ single-screen mirroring), `11` (Color Dreams), `34` (BNROM), `66` (GxROM/MHROM w/ bus conflicts), and `71` (Camerica).
-- **Native Frontend**: `NSApplication` + `NSWindow` + nearest-neighbor `CALayer` + `CGBitmapContext` (`256×240` upscaled to `512×480`), `NSEvent` keyboard input, and `-nostdlib` system linkage only.
+| BladeBuster · ARM64 | PCM graphics demo · x86-64 through Rosetta |
+| --- | --- |
+| ![BladeBuster title screen with its pixel-art logo and score attack menu](docs/screenshots/bladebuster.png) | ![PCM graphics demo with a pixel-art portrait and animated stripes](docs/screenshots/pcm-demo.png) |
 
-## Build & Run
+Both ROMs are available in the public `nes-test-roms` fixture checkout used below. [Test and demo ROMs](https://github.com/christopherpow/nes-test-roms/tree/95d8f621ae55cee0d09b91519a8989ae0e64753b/other)
+
+## Quick start
+
+Use macOS 12 or later with the Xcode Command Line Tools. Install Python 3.9 or later for the Intel build, tests, and benchmarks.
 
 ```sh
 make
-./nes <rom.nes>
+make test TEST_ARGS=--quick
 ```
 
-Useful targets and flags:
+Plain `make` selects the host architecture. Apple Silicon can run the Intel executable through Rosetta.
+
+| Build | Command | Run |
+| --- | --- | --- |
+| Apple Silicon | `make nes` | `./nes game.nes` |
+| Intel x86-64 | `make x86` | `./nes-x86_64 game.nes` |
+| Intel assembly source | `make nes_x86_64.s` | Generates `nes_x86_64.s` for inspection |
+
+Use the pinned fixture revision to try the ROMs shown above or reproduce the full tests.
 
 ```sh
-./nes -h <frames> [-p <hex_pc>] [-d] <rom.nes>   # Headless run + register / $6000 / $F0 / $F8 / console dump
-make size                                        # Print on-disk size and Mach-O segment/section breakdown
-make bench                                       # Reproduce ARM64 binary-size comparison against binji/smolnes
-make test                                        # Run synthetic + standard nes-test-roms accuracy & mapper suites
+git clone https://github.com/christopherpow/nes-test-roms.git /tmp/nes-test-roms
+git -C /tmp/nes-test-roms checkout --detach 95d8f621ae55cee0d09b91519a8989ae0e64753b
+./nes /tmp/nes-test-roms/other/BladeBuster.nes
 ```
 
-## Controls
+Use `./nes-x86_64` in the examples when running the Intel build. Run the PCM demo with `/tmp/nes-test-roms/other/PCM.demo.wgraphics.nes`.
 
-| Key | NES Button |
-| :--- | :--- |
-| `Arrow keys` / `W A S D` | D-Pad |
-| `X` / `K` | A |
-| `Z` / `J` | B |
-| `Space` | Select |
-| `Return` | Start |
-| `Esc` | Quit |
+### Controls
 
-## Binary Size Breakdown (`size -m nes`)
+Keyboard input drives controller 1.
 
-- `__TEXT,__text`: **`14,328` bytes** (`< 16,384` B; includes CPU/PPU/APU/mappers, Bisqwit NTSC synthesizer, Cocoa/AudioQueue frontend, tables, and strings)
-- `__TEXT,__stubs`: `252` bytes (`21` dynamic stubs)
-- Total `__TEXT` sections: **`14,580` bytes** (single `16 KiB` `__TEXT` segment page)
-- `__DATA,__got`: `168` bytes (`-Wl,-no_data_const` folds GOT into the `16 KiB` `__DATA` page)
-- `__DATA,__bss`: `286,720` bytes (`.zerofill`, `0` bytes on disk)
-- Signed Mach-O file on disk: **`34,736` bytes** (`__TEXT` 16,384 B + `__DATA` 16,384 B + `__LINKEDIT` 1,968 B)
+| Key | NES button |
+| --- | --- |
+| Arrow keys or W A S D | D-pad |
+| X or K | A |
+| Z or J | B |
+| Space | Select |
+| Return | Start |
+| Esc | Quit |
 
-## Reproducible ARM64 Size Comparison vs `smolnes`
+### Headless mode
 
-Run `./scripts/compare_smolnes.sh` (or `make bench`) to clone/build [binji/smolnes](https://github.com/binji/smolnes) (`rev 007eb03`) for Apple Silicon ARM64 (`Apple clang 21.0.0`, `macOS 27.3`, Homebrew `sdl2-compat 2.32.74` / `sdl3 3.4.20`) and compare directly against `nes`:
+```sh
+./nes -h 600 -d /tmp/nes-test-roms/other/BladeBuster.nes
+./nes -h 10 -p C000 -d /tmp/nes-test-roms/other/nestest.nes
+```
 
-| Binary | Disk Size (B) | `__TEXT,__text` (B) | Total `__TEXT` (B) | BSS / RAM (B) | 3rd-Party Dynamic Deps | Savings vs `smolnes` |
-| :--- | ---: | ---: | ---: | ---: | :--- | :--- |
-| **`extrasmolnes` (`nes`)** | **34,736** | **14,328** | **14,580** | **286,720** | **None (OS frameworks only)** | baseline |
-| `smolnes` (`-O2` upstream default) | 54,344 | 8,660 | 9,280 | 3,231,746 | `libSDL2-2.0.0.dylib` | `nes` is **36.1% smaller** (`-19,608` B) |
-| `smolnes` (`-O2 + strip -x`) | 52,672 | 8,660 | 9,280 | 3,231,746 | `libSDL2-2.0.0.dylib` | `nes` is **34.1% smaller** (`-17,936` B) |
-| `smolnes` (`-Oz -Wl,-dead_strip,-S + strip -x`) | 52,640 | 7,224 | 7,862 | 3,231,746 | `libSDL2-2.0.0.dylib` | `nes` is **34.0% smaller** (`-17,904` B) |
+- `-h frames` runs a positive decimal number of frames with window and audio-device setup bypassed. The PPU and APU still advance for checksums and timing tests.
+- `-d` prints registers, memory status, CPU cycles, a framebuffer checksum, audio sample energy, and any recognized test-ROM output after the headless run.
+- `-p hex_pc` overrides the reset PC. It accepts hexadecimal with an optional `0x` prefix. Regular ROMs use their reset vector.
+- `--` marks the next argument as the ROM name, including names that start with a hyphen.
 
-Why `extrasmolnes` produces a ~34–36% smaller Mach-O executable and uses **11.3× less RAM** despite implementing far more hardware:
-- `smolnes` emits separate `__DATA_CONST` and `__DATA` Mach-O `16 KiB` pages (4 file-backed segments vs 3 in `extrasmolnes`), statically reserves ~3.08 MiB in `__DATA,__common`, and relies on external `libSDL2` (`523,840` B + `libSDL3` `2,522,016` B at runtime).
-- `smolnes` compiles smaller `__text` primarily because it omits the **2A03 APU / sound entirely**, omits **unofficial CPU opcodes**, omits **cycle-exact dummy R/W, DMA cycle stealing, interrupt timing, PPU open bus decay, diagonal sprite overflow, VBL race dots, and M2-filtered MMC3 A12 IRQ**, and hardcodes a 64-color palette + mappers `0/1/2/3/4/7` (`66` GxROM unsupported).
+## Cartridge compatibility
 
-## Accuracy & Compatibility Results (`make test`)
+| Mapper | Boards |
+| --- | --- |
+| 0, 1, 2, 3 | NROM, MMC1, UxROM, CNROM |
+| 4 | MMC3 with default Sharp IRQ behavior, hard-wired mirroring (NES 2.0 submapper 2), or alternate NEC IRQ behavior (submapper 4) |
+| 7, 11 | AxROM, Color Dreams |
+| 34 | BNROM and NINA-001. The loader distinguishes them using the NES 2.0 submapper or the legacy CHR-ROM size. |
+| 66, 71 | GxROM, Camerica |
 
-Verified via `python3 tests/run_tests.py` against `christopherpow/nes-test-roms`:
+The loader accepts iNES headers, trainers at `$7000–$71FF`, and NES 2.0 images with linear ROM sizes and supported NTSC configurations. Supported NES 2.0 CHR-RAM sizes are 1, 2, 4, and 8 KiB. PAL/Dendy timing, exponent-encoded ROM sizes, and battery-save files remain unsupported. The PPU uses a deterministic power-on palette and one fixed CPU/PPU clock alignment. [NES 2.0 format](https://www.nesdev.org/wiki/NES_2.0), [MMC3](https://www.nesdev.org/wiki/MMC3), [mapper 34](https://www.nesdev.org/wiki/INES_Mapper_034)
 
-- **Self-contained unit & Cocoa/AudioQueue smoke suite**: **PASS** (CLI delay, unofficial opcodes, `$4016` open-loop bits, DMC DMA/IRQ, live GUI presentation)
-- **Standard Accuracy Suites (`101/101` configured test ROMs passing)**:
-  - **CPU**: `nestest` (`-p C000`, `1/1`), `instr_test-v5` (`16/16`), `instr_timing` (`2/2`), `instr_misc` (`4/4`), `cpu_dummy_reads` (`1/1`), `cpu_dummy_writes` (`2/2`), `cpu_exec_space` (`2/2`), `branch_timing_tests` (`3/3`), `cpu_interrupts_v2` (`5/5`)
-  - **PPU**: `ppu_vbl_nmi` (`10/10`), `vbl_nmi_timing` (`7/7`), `sprite_hit_tests_2005.10.05` (`11/11`), `sprite_overflow_tests` (`5/5`), `ppu_read_buffer` (`1/1`), `ppu_open_bus` (`1/1`), `oam_read` (`1/1`), `oam_stress` (`1/1`), `blargg_ppu_tests_2005.09.15b` (`4/4` functional: `palette_ram`, `sprite_ram`, `vbl_clear_time`, `vram_access`)
-  - **APU & Timing**: `apu_test` (`8/8`), `blargg_apu_2005.07.30` (`01..08`, `8/8`), `read_joy3/thorough_test` (`1/1`), `dmc_dma_during_read4` (`dma_2007_write`, `read_write_2007`, `2/2`)
-  - **Mappers**: `mmc3_test_2` Rev B (`5/5`: `1-clocking`, `2-details`, `3-A12_clocking`, `4-scanline_timing`, `5-MMC3`)
-- **Known out-of-scope / failing sub-tests in `nes-test-roms`** (not masked):
-  - `blargg_ppu_tests_2005/power_up_palette` (`$F0=02`, checks blargg's console's hardware palette RAM power-up state)
-  - `mmc3_test_2/6-MMC3_alt` (`$6000=02`, Rev A behavior mutually exclusive with Rev B `5-MMC3`)
-  - `blargg_apu_2005.07.30` `09.reset_timing`, `10.len_halt_timing`, `11.len_reload_timing` (`$F0=04/03/04` sub-cycle halt/reload edge timing)
-  - `sprdma_and_dmc_dma` (`$6000=01`) and `dmc_dma_during_read4` `dma_2007_read`/`dma_4016_read`/`double_2007_read`
-- **Verified Commercial & Open-Source Game/Demo ROMs**:
-  - Commercial (local user ROM): `Super Mario Bros. + Duck Hunt (USA).nes` (**Mapper 66** GxROM — verified headless & live Cocoa/AudioQueue)
-  - Open-source ROMs across core mappers (`nes-test-roms`): `Sayoonara!.NES` & `nes15-NTSC.nes` (**Mapper 0**), `Retrocoders - Years behind.NES` (**Mapper 1**), `240pee.nes` & `PCM.demo.wgraphics.nes` (**Mapper 2**), `CMC80s.NES` & `quantum_disco_brothers_by_wAMMA.nes` (**Mapper 3**), `BladeBuster.nes` (**Mapper 4**), `oam3.nes` (**Mapper 7**), `test001.nes` (**Mapper 11**), `240pee-bnrom.nes` (**Mapper 34**).
+## Accuracy tests
+
+| Command | Coverage |
+| --- | --- |
+| `make test TEST_ARGS=--quick` | Self-contained CPU, APU, ROM loader, and mapper tests. Runs headless with no external ROMs. |
+| `make test` | Native build, live GUI and AudioQueue smoke test, and external accuracy ROMs and demos. |
+| `make test-x86` | The full test suite for the Intel executable. |
+| `make test-parity` | Both executables, including headless state and console output comparisons. Run on Apple Silicon with Rosetta. |
+
+The verified parity run passed **110/110 accuracy ROMs and 11 public mapper demos**, plus the self-contained and GUI smoke tests on both builds. The accuracy cases exercise APU reset and length-counter collisions, OAM/DMC DMA overlap, controller and PPUDATA reads during DMA, consecutive PPUDATA reads, and both MMC3 IRQ behaviors. The self-contained tests also check all eight MMC3 CHR windows in both A12 modes. The external suite excludes the PPU power-up palette test, which checks a particular console's power-on contents.
+
+Point the runner at another fixture checkout with `--rom-dir`. Pass `--no-gui` to run the full accuracy and demo suites on a machine without a desktop session.
+
+```sh
+make test TEST_ARGS="--rom-dir /path/to/nes-test-roms --no-gui"
+```
+
+## Size and speed
+
+Measured on Apple Silicon against revision `4e733cf` with Apple clang 21.0.0. File size includes the ad-hoc signature. The zero-filled state column measures bytes reserved by Mach-O for emulator state and buffers.
+
+| Build | Mach-O file | `__TEXT,__text` | Zero-filled state |
+| --- | ---: | ---: | ---: |
+| Previous ARM64 | 34,736 B | 14,328 B | 286,720 B |
+| Current ARM64 | 34,672 B | 14,308 B | 282,624 B |
+| Current x86-64 | 34,728 B | 24,787 B | 282,624 B |
+
+Headless measurements use the median of five runs of 1,800 frames per ROM.
+
+| ROM | Previous ARM64 | Current ARM64 | Throughput gain |
+| --- | ---: | ---: | ---: |
+| BladeBuster | 956 frames/s | 1,074 frames/s | 12.4% |
+| PCM demo | 933 frames/s | 1,092 frames/s | 17.0% |
+
+Build the previous revision in a temporary directory to reproduce the ARM64 speed comparison.
+
+```sh
+make nes
+baseline_dir=$(mktemp -d)
+git archive 4e733cf | tar -x -C "$baseline_dir"
+make -C "$baseline_dir" nes
+for rom in BladeBuster.nes PCM.demo.wgraphics.nes; do
+  python3 scripts/bench_speed.py "/tmp/nes-test-roms/other/$rom" --baseline "$baseline_dir/nes"
+done
+```
+
+Pass `--nes-bin ./nes-x86_64` to time the Intel executable. Use `make size` for the native binary's current section sizes. Use `make bench` for the ARM64 size comparison with smolnes. That comparison uses SDL2 and pkg-config to build smolnes. [smolnes](https://github.com/binji/smolnes)
